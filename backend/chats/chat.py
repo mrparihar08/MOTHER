@@ -16,7 +16,7 @@ from sqlalchemy import func
 from backend.api.database import get_db
 from backend.api.models.vitya import Conversation, ChatMessage
 from backend.api.auth import AuthenticatedUser, token_required
-from backend.chats.handlers.file_handler import handle_file_request
+from backend.chats.handlers.file_handler import handle_file_request, has_file_intent, is_generative_file_request, detect_file_type
 from backend.chats.handlers.news_handler import handle_news_request
 from backend.chats.handlers.wiki_handler import handle_wiki_request
 from backend.chats.handlers.dora_handler import handle_dora_health, is_health_query
@@ -47,21 +47,21 @@ def find_conversation_by_id(db: Session, conv_id: Any, user_id: int) -> Optional
     conv = None
     if isinstance(conv_id, int) or (isinstance(conv_id, str) and str(conv_id).isdigit()):
         target_int = int(conv_id)
-        # 1. First priority: match the user-scoped index (1, 2, 3... per user)
+        # 1. Primary priority: match global primary key id (Conversation.id)
         conv = (
             db.query(Conversation)
             .filter(
-                Conversation.user_conv_index == target_int,
+                Conversation.id == target_int,
                 Conversation.user_id == user_id,
             )
             .first()
         )
-        # 2. Second priority: match global primary key id
+        # 2. Secondary fallback: match user-scoped index if not found by primary key
         if not conv:
             conv = (
                 db.query(Conversation)
                 .filter(
-                    Conversation.id == target_int,
+                    Conversation.user_conv_index == target_int,
                     Conversation.user_id == user_id,
                 )
                 .first()
@@ -278,8 +278,19 @@ def chat(
             )
         elif req_mode in ("wiki", "wikipedia") or msg.startswith("/wiki") or msg.startswith("/wikipedia"):
             res = handle_wiki_request(msg, user_message, force=True)
-        elif req_mode in ("file", "export", "doc", "pdf", "csv", "docx", "pptx") or msg.startswith("/presentation") or msg.startswith("/ppt") or msg.startswith("/export") or msg.startswith("/download") or msg.startswith("/csv") or msg.startswith("/pdf"):
-            res = handle_file_request(msg, user_message, current_user, force=True)
+        elif (
+            req_mode in ("file", "export", "doc", "pdf", "csv", "docx", "pptx")
+            or msg.startswith(("/presentation", "/ppt", "/export", "/download", "/csv", "/pdf", "/doc", "/docx"))
+            or has_file_intent(msg)
+        ):
+            res = handle_file_request(
+                msg,
+                user_message,
+                current_user,
+                force=True,
+                db=db,
+                conversation_id=resolved_conv_id,
+            )
         elif req_mode in ("dora", "health", "medical", "doctor") or msg.startswith("/dora") or intent == Intent.HEALTH:
             res = handle_dora_health(msg, user_message, force=True if (req_mode or msg.startswith("/dora")) else False)
         elif req_mode in ("shop", "shopping", "amazon", "flipkart") or msg.startswith("/shop") or intent == Intent.SHOPPING:
@@ -368,7 +379,7 @@ def chat(
         db.commit()
 
         if isinstance(res, dict):
-            disp_id = getattr(conversation, "user_conv_index", None) or conversation.id
+            disp_id = conversation.id
             res["conversation_id"] = disp_id
             res["id"] = disp_id
             res["unique_id"] = getattr(conversation, "unique_id", None)
@@ -433,6 +444,14 @@ def chat_stream(
         accumulated_text = []
         structured_payload = None
 
+        is_generative_export = has_file_intent(msg) and is_generative_file_request(msg)
+        is_file_req = (
+            (req_mode in ("file", "export", "doc", "pdf", "csv", "docx", "pptx")
+            or msg.startswith(("/presentation", "/ppt", "/export", "/download", "/csv", "/pdf", "/doc", "/docx"))
+            or has_file_intent(msg))
+            and not is_generative_export
+        )
+
         is_news_req = (
             req_mode in ("news", "headlines")
             or msg.startswith("/news")
@@ -441,8 +460,33 @@ def chat_stream(
         )
 
         try:
+            file_res = None
             news_res = None
-            if is_news_req:
+
+            if is_file_req:
+                file_res = handle_file_request(
+                    msg,
+                    user_message,
+                    current_user,
+                    force=True,
+                    db=db,
+                    conversation_id=resolved_conv_id,
+                )
+
+            if file_res is not None:
+                if isinstance(file_res, dict):
+                    structured_payload = file_res
+                    yield f"data: {json.dumps({'type': 'structured', 'payload': file_res})}\n\n"
+                    txt = file_res.get("text", "")
+                    if txt:
+                        accumulated_text.append(txt)
+                        yield f"data: {json.dumps({'type': 'token', 'token': txt})}\n\n"
+                else:
+                    text_str = str(file_res)
+                    accumulated_text.append(text_str)
+                    yield f"data: {json.dumps({'type': 'token', 'token': text_str})}\n\n"
+
+            elif is_news_req:
                 from backend.chats.handlers.news_handler import handle_news_request
                 news_res = handle_news_request(
                     msg=msg,
@@ -452,7 +496,9 @@ def chat_stream(
                     force=True if (req_mode or msg.startswith("/news") or msg.startswith("/headlines")) else False,
                 )
 
-            if news_res is not None:
+            if file_res is not None:
+                pass
+            elif news_res is not None:
                 if isinstance(news_res, dict) and news_res.get("type") == "news":
                     structured_payload = news_res
                     yield f"data: {json.dumps({'type': 'structured', 'payload': news_res})}\n\n"
@@ -499,6 +545,50 @@ def chat_stream(
             yield f"data: {json.dumps({'type': 'token', 'token': f' [Error: {str(e)}]' })}\n\n"
 
         # 3. Final completion event and persist conversation
+        if is_generative_export and accumulated_text:
+            raw_gen_text = "".join(accumulated_text).strip()
+            try:
+                from backend.chats.utils.document_generators import generate_pdf_from_text, generate_doc_from_text
+                from backend.chats.handlers.file_handler import make_safe_filename
+                import time, uuid
+                
+                f_type = detect_file_type(msg)
+                if f_type == "unknown":
+                    f_type = "pdf"
+                
+                disp_name = user_name or "Pradeep_Parihar"
+                doc_title = f"{disp_name}_Resume" if "resume" in msg or "cv" in msg else f"{disp_name}_Document"
+                safe_title = make_safe_filename(doc_title)
+                disk_name = f"{safe_title}_{int(time.time())}_{uuid.uuid4().hex[:6]}.{f_type}"
+                
+                root_d = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+                out_d = os.path.join(root_d, "outputs", "documents")
+                os.makedirs(out_d, exist_ok=True)
+                target_fp = os.path.join(out_d, disk_name)
+                
+                if f_type == "docx":
+                    f_buf = generate_doc_from_text(raw_gen_text, user_title=safe_title)
+                else:
+                    f_buf = generate_pdf_from_text(raw_gen_text, user_title=safe_title)
+                
+                with open(target_fp, "wb") as f_out:
+                    f_out.write(f_buf.getvalue())
+                
+                f_url = f"/outputs/documents/{disk_name}"
+                type_up = f_type.upper()
+                structured_payload = {
+                    "type": "download_link",
+                    "fileType": f_type,
+                    "title": f"{disp_name} - Rewritten Resume ({type_up})",
+                    "fileName": disk_name,
+                    "content": f_url,
+                    "download_url": f_url,
+                    "text": raw_gen_text,
+                }
+                yield f"data: {json.dumps({'type': 'structured', 'payload': structured_payload})}\n\n"
+            except Exception as exp_err:
+                logger.warning("Error generating auto-export document at end of stream: %s", exp_err)
+
         if structured_payload:
             full_text = _extract_assistant_content(structured_payload)
         else:
@@ -538,7 +628,7 @@ def chat_stream(
             db.rollback()
             logger.warning("Failed to persist streaming chat: %s", e)
 
-        disp_id = getattr(conversation, "user_conv_index", None) or conv_id
+        disp_id = conversation.id if conversation else conv_id
         yield f"data: {json.dumps({'type': 'done', 'conversation_id': disp_id, 'id': disp_id, 'unique_id': getattr(conversation, 'unique_id', None), 'full_text': full_text})}\n\n"
 
     return StreamingResponse(
@@ -677,7 +767,7 @@ async def chat_multimodal(
         db.commit()
 
         if isinstance(res, dict):
-            disp_id = getattr(conversation, "user_conv_index", None) or conversation.id
+            disp_id = conversation.id
             res["conversation_id"] = disp_id
             res["id"] = disp_id
             res["unique_id"] = getattr(conversation, "unique_id", None)
@@ -735,7 +825,7 @@ def get_chat_history(
         .all()
     )
 
-    disp_id = getattr(conversation, "user_conv_index", None) or conversation.id
+    disp_id = conversation.id
     return {
         "conversation_id": disp_id,
         "id": disp_id,
@@ -823,9 +913,10 @@ def get_conversations(
 
         result.append(
             {
-                "id": getattr(c, "user_conv_index", None) or c.id,
-                "unique_id": c.unique_id or f"conv_{getattr(c, 'user_conv_index', None) or c.id}",
-                "conversation_id": getattr(c, "user_conv_index", None) or c.id,
+                "id": c.id,
+                "unique_id": c.unique_id or f"conv_{c.id}",
+                "conversation_id": c.id,
+                "user_conv_index": getattr(c, "user_conv_index", None) or c.id,
                 "db_id": c.id,
                 "title": conv_title,
                 "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -848,7 +939,7 @@ def create_new_conversation(
     db.add(conversation)
     db.commit()
     db.refresh(conversation)
-    disp_id = conversation.user_conv_index or conversation.id
+    disp_id = conversation.id
     return {
         "conversation_id": disp_id,
         "unique_id": getattr(conversation, "unique_id", None),
@@ -961,7 +1052,7 @@ def update_conversation_title(
             db.commit()
             db.refresh(conversation)
 
-    disp_id = getattr(conversation, "user_conv_index", None) or conversation.id
+    disp_id = conversation.id
     return {
         "conversation_id": disp_id,
         "id": disp_id,

@@ -101,3 +101,16 @@ def clear_rag_documents(
     cid = conversation_id or 0
     rag_store.clear_documents(cid, user_id=current_user.id)
     return {"message": "Document knowledge base cleared successfully", "conversation_id": conversation_id}
+
+
+@router.delete("/documents/{filename}")
+def delete_single_document(
+    filename: str,
+    conversation_id: Optional[int] = None,
+    current_user: User = Depends(token_required),
+):
+    """Delete a specific document from the knowledge base."""
+    cid = conversation_id or 0
+    rag_store.delete_document(cid, filename, user_id=current_user.id)
+    return {"message": f"Document '{filename}' deleted successfully", "filename": filename, "conversation_id": conversation_id}
+

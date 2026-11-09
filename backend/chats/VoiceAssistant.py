@@ -344,7 +344,7 @@ async def voice_chat_endpoint(
     except Exception as save_err:
         logger.warning("Failed to save voice turn to DB: %s", save_err)
 
-    disp_id = getattr(conversation, "user_conv_index", None) or conversation.id
+    disp_id = conversation.id
 
     return {
         "status": "success",

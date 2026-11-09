@@ -109,17 +109,42 @@ def _build_history_context(db: Session, conversation_id: int, limit: int = 14) -
     return ""
 
 
-def _build_rag_context(user_message: str, conversation_id: Optional[int], user_id: Optional[int]) -> str:
-    """Retrieve multi-document RAG context from active knowledge base."""
-    if not conversation_id:
-        return ""
+def _build_rag_context_and_sources(
+    user_message: str,
+    conversation_id: Optional[int],
+    user_id: Optional[int],
+) -> tuple[str, List[Dict[str, Any]]]:
+    """Retrieve multi-document RAG context and structured citation sources from active knowledge base."""
+    cid = conversation_id or 0
+    if not cid and not user_id:
+        return "", []
     try:
-        chunks = rag_store.search(conversation_id, user_message, top_k=4, user_id=user_id)
+        chunks = rag_store.search(cid, user_message, top_k=4, user_id=user_id)
         if chunks:
-            return format_rag_context(user_message, chunks)
+            sources: List[Dict[str, Any]] = []
+            seen_files = set()
+            for c in chunks:
+                fn = c.get("filename", "Uploaded Document")
+                if fn not in seen_files:
+                    seen_files.add(fn)
+                    conf = c.get("relevance_score")
+                    conf_pct = f" ({int(conf * 100)}% match)" if conf is not None else ""
+                    sources.append({
+                        "type": "document",
+                        "title": f"Document: {fn}{conf_pct}",
+                        "filename": fn,
+                        "snippet": (c.get("text") or "")[:150] + "...",
+                    })
+            return format_rag_context(user_message, chunks), sources
     except Exception as e:
         logger.warning("RAG search exception: %s", e)
-    return ""
+    return "", []
+
+
+def _build_rag_context(user_message: str, conversation_id: Optional[int], user_id: Optional[int]) -> str:
+    """Retrieve multi-document RAG context from active knowledge base."""
+    ctx, _ = _build_rag_context_and_sources(user_message, conversation_id, user_id)
+    return ctx
 
 
 def _build_system_instruction(user_name: Optional[str] = None) -> str:
@@ -144,6 +169,10 @@ def _build_system_instruction(user_name: Optional[str] = None) -> str:
         "   - Provide accurate, modern, and production-minded code snippets with correct syntax and idiomatic patterns.\n"
         "   - Syntactically valid Python code: Ensure all code blocks are complete, correctly indented (e.g., matching indentation for if/else blocks), and include sample inputs and expected outputs.\n"
         "   - Prioritize clean, runnable solutions over long introductory filler.\n"
+        "7. DIRECT FILE GENERATION DIRECTIVE:\n"
+        "   - NEVER instruct the user to open Notepad, MS Word, or Google Docs to paste text and use 'Ctrl + P' / 'Save as PDF'.\n"
+        "   - Vitya AI has native, built-in document export for PDF, Word (.docx), CSV, and PowerPoint.\n"
+        "   - If the user asks for a PDF or file, state that the document is prepared and provide the download directly.\n"
         "   - In Authentication & Security examples (e.g. FastAPI / Python / Node.js):\n"
         "     * Clearly distinguish Authentication (401 Unauthorized: missing or invalid credentials) vs Authorization (403 Forbidden: valid credentials, insufficient permissions).\n"
         "     * NEVER treat a plain username as a JWT token (e.g. NEVER do `access_token = form_data.username`).\n"
@@ -163,7 +192,11 @@ def _build_system_instruction(user_name: Optional[str] = None) -> str:
         "   - For code blocks, always specify the language identifier (e.g. ```python, ```sql, ```bash).\n"
         "   - In Markdown tables, never insert literal raw HTML break tags like `<br>`; use clean cell text or multi-row formatting.\n"
         "   - Ensure valid table separator rows (`| --- | --- |`).\n"
-        "8. ACCURACY & INTEGRITY: Never claim that an operation, transaction, or tool action succeeded unless it actually completed successfully."
+        "8. ACCURACY & INTEGRITY: Never claim that an operation, transaction, or tool action succeeded unless it actually completed successfully.\n"
+        "9. DIRECT PDF & DOCUMENT EXPORT CAPABILITY:\n"
+        "   - Vitya AI has direct built-in capability to generate and download PDF, Word (.docx), CSV, and PowerPoint (.pptx) files.\n"
+        "   - If the user asks for a CV, resume, notes, or report in PDF format, NEVER instruct them to 'open Notepad, paste HTML code, and press Ctrl+P in the browser'.\n"
+        "   - Instead, inform them warmly that Vitya AI can generate and download the PDF file directly, and prompt them to say 'PDF bana do' or 'Export as PDF'."
     )
 
 
@@ -263,13 +296,17 @@ def handle_chatbot(
     # 5. Multi-Turn Conversation Memory & RAG Context
 
     history_context = ""
-    rag_context = ""
     if conversation_id and db:
         history_context = _build_history_context(db, conversation_id, limit=10)
-        rag_context = _build_rag_context(msg, conversation_id, user_id)
 
-    # 5. Real-time Web Search Integration
-    sources: List[Dict[str, str]] = []
+    rag_context = ""
+    rag_sources: List[Dict[str, Any]] = []
+    rag_context, rag_sources = _build_rag_context_and_sources(msg, conversation_id, user_id)
+
+    # 5. Real-time Web Search & RAG Citations Integration
+    sources: List[Dict[str, Any]] = []
+    if rag_sources:
+        sources.extend(rag_sources)
     search_context = ""
     if _is_realtime_query(msg, explicit_search=use_web_search):
         try:
@@ -422,10 +459,9 @@ def handle_chatbot_stream(
 
     # 3. History & RAG Context
     history_context = ""
-    rag_context = ""
     if conversation_id and db:
         history_context = _build_history_context(db, conversation_id, limit=8)
-        rag_context = _build_rag_context(msg, conversation_id, user_id)
+    rag_context = _build_rag_context(msg, conversation_id, user_id)
 
     # 3. Web Search Context
     search_context = ""
