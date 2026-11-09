@@ -103,10 +103,14 @@ async def lifespan(app: FastAPI):
 # ---------------------------
 # APP INIT
 # ---------------------------
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
+is_production = ENVIRONMENT == "production"
+
 app = FastAPI(
     title="Vitya AI API",
     version="1.0.0",
-    docs_url="/docs",   # disable later if needed
+    docs_url=None if is_production else "/docs",
+    openapi_url=None if is_production else "/openapi.json",
     redoc_url=None,
     lifespan=lifespan,
 )
@@ -118,6 +122,7 @@ origins_env = os.getenv("CORS_ORIGINS", "").strip()
 default_origins = [
     "https://vitya-expense.onrender.com",
     "https://vitya-chat.onrender.com",
+    "https://prestudio.onrender.com",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "http://localhost:5173",
@@ -138,7 +143,7 @@ else:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_origin_regex=r"^(https?|capacitor)://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$|^https://.*\.onrender\.com$",
+    allow_origin_regex=r"^(https?|capacitor)://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$|^https://(vitya-expense|vitya-chat)\.onrender\.com$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

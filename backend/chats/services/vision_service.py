@@ -11,13 +11,14 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 PRIMARY_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-FALLBACK_VISION_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-1.5-flash",
-]
+FALLBACK_VISION_MODELS = ["gemini-3.5-flash-lite", 
+                   "gemini-3.5-flash", 
+                   "gemini-3.6-flash", 
+                   "gemini-flash-latest",
+                   "gemini-2.0-flash",
+                   "gemini-1.5-flash",
+                   "gemini-2.5-flash",
+                   "gemini-1.5-pro"]
 
 
 class BaseVisionProvider(ABC):

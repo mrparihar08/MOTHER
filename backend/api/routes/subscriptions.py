@@ -11,7 +11,9 @@ from backend.api.schemas.vitya import (
     SubscriptionUpdate,
 )
 from backend.api.auth import token_required
+import logging
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -32,10 +34,18 @@ def create_subscription(
         status="active",
         user_id=current_user.id,
     )
-    db.add(sub)
-    db.commit()
-    db.refresh(sub)
-    return sub
+    try:
+        db.add(sub)
+        db.commit()
+        db.refresh(sub)
+        return sub
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to create subscription: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create subscription due to a database error.",
+        )
 
 
 @router.get("", response_model=List[SubscriptionResponse])
@@ -127,9 +137,17 @@ def update_subscription(
                 val = val.strip()
             setattr(sub, field, val)
 
-    db.commit()
-    db.refresh(sub)
-    return sub
+    try:
+        db.commit()
+        db.refresh(sub)
+        return sub
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to update subscription %s: %s", subscription_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update subscription due to a database error.",
+        )
 
 
 @router.delete("/{subscription_id}", status_code=status.HTTP_200_OK)
@@ -146,6 +164,14 @@ def delete_subscription(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found")
 
-    db.delete(sub)
-    db.commit()
-    return {"message": f"Subscription '{sub.name}' deleted successfully"}
+    try:
+        db.delete(sub)
+        db.commit()
+        return {"message": f"Subscription '{sub.name}' deleted successfully"}
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to delete subscription %s: %s", subscription_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete subscription due to a database error.",
+        )

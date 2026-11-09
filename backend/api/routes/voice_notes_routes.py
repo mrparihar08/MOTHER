@@ -34,7 +34,7 @@ except Exception as e:
 
 from backend.api.database import get_db
 from backend.api.models.vitya import Task, CalendarEvent, Note, User
-from backend.api.auth import optional_current_user
+from backend.api.auth import optional_current_user, token_required
 from backend.chats.services.gemini_service import get_gemini_client, PRIMARY_MODEL, FALLBACK_MODELS
 
 router = APIRouter()
@@ -374,12 +374,15 @@ async def transcribe_and_analyze_audio(
     if not audio or not audio.filename:
         raise HTTPException(status_code=400, detail="No audio file received.")
 
+    MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
     audio_bytes = await audio.read()
     if len(audio_bytes) == 0:
         raise HTTPException(status_code=400, detail="Audio recording is empty.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Audio recording exceeds 25MB limit.")
 
     filename = audio.filename or "recording.webm"
-    user_id = current_user.id if current_user else 1
+    user_id = current_user.id if current_user else None
 
     # 1. Run Whisper transcription in threadpool
     transcript = await run_in_threadpool(_transcribe_with_whisper, audio_bytes, filename)
@@ -410,9 +413,9 @@ async def transcribe_and_analyze_audio(
             item["id"] = f"act_{uuid.uuid4().hex[:6]}"
         item["injected"] = False
 
-    # 3. Optional Auto-Injection
+    # 3. Optional Auto-Injection (strictly user-scoped; guests receive client-side preview only)
     injected_counts = {"tasks": 0, "calendar": 0, "note": False}
-    if auto_inject and action_items:
+    if auto_inject and action_items and user_id is not None:
         try:
             for itm in action_items:
                 if itm.get("type") == "calendar":
@@ -468,13 +471,14 @@ async def transcribe_and_analyze_audio(
 def inject_action_items_to_workspace(
     req: InjectActionItemsRequest,
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(optional_current_user),
+    current_user: User = Depends(token_required),
 ):
     """
     Directly injects identified meeting action items into TasksApp and CalendarApp tables,
     and saves the structured meeting notes into NotesApp.
+    Requires authenticated user.
     """
-    user_id = current_user.id if current_user else 1
+    user_id = current_user.id
 
     created_tasks = []
     created_events = []

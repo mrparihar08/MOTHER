@@ -17,8 +17,33 @@ from backend.chats.services.gemini_service import generate_response
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# In-memory document storage for research sessions (keyed by session/user)
-_RESEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
+import collections
+
+class BoundedResearchCache:
+    def __init__(self, max_items: int = 50):
+        self.max_items = max_items
+        self.cache: collections.OrderedDict[str, Dict[str, Any]] = collections.OrderedDict()
+
+    def get(self, doc_id: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        if doc_id == "sample":
+            return SAMPLE_RESEARCH_PAPER
+        if doc_id not in self.cache:
+            return None
+        doc = self.cache[doc_id]
+        doc_owner = doc.get("user_id")
+        if doc_owner is not None and user_id is not None and doc_owner != user_id and doc_owner != 0:
+            logger.warning("Unauthorized research doc access: doc_owner=%s, requester=%s", doc_owner, user_id)
+            return None
+        self.cache.move_to_end(doc_id)
+        return doc
+
+    def set(self, doc_id: str, doc_data: Dict[str, Any]) -> None:
+        if len(self.cache) >= self.max_items:
+            self.cache.popitem(last=False)
+        self.cache[doc_id] = doc_data
+        self.cache.move_to_end(doc_id)
+
+_RESEARCH_CACHE = BoundedResearchCache(max_items=50)
 
 SAMPLE_RESEARCH_PAPER = {
     "filename": "Transformer_Architectures_Scaling_Laws_2026.pdf",
@@ -142,6 +167,9 @@ async def upload_research_document(
     file_bytes = await file.read()
     if len(file_bytes) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MB limit
+    if len(file_bytes) > MAX_DOC_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Document exceeds 20MB limit.")
 
     uid = current_user.id if current_user else 0
     cid = 99999  # dedicated research conversation namespace
@@ -203,6 +231,7 @@ async def upload_research_document(
 
     doc_data = {
         "doc_id": doc_id,
+        "user_id": uid,
         "filename": filename,
         "title": filename.rsplit(".", 1)[0].replace("_", " ").title(),
         "page_count": len(pages),
@@ -211,7 +240,7 @@ async def upload_research_document(
         "pages": pages,
     }
 
-    _RESEARCH_CACHE[doc_id] = doc_data
+    _RESEARCH_CACHE.set(doc_id, doc_data)
     return doc_data
 
 
@@ -225,7 +254,10 @@ async def query_research_document(
     Supports contextual highlighted text analysis.
     """
     doc_id = payload.doc_id or "sample"
-    doc = _RESEARCH_CACHE.get(doc_id) or (SAMPLE_RESEARCH_PAPER if doc_id == "sample" else None)
+    uid = current_user.id if current_user else None
+    doc = _RESEARCH_CACHE.get(doc_id, user_id=uid)
+    if not doc and doc_id != "sample":
+        raise HTTPException(status_code=404, detail="Research document not found or access denied")
     
     doc_title = doc.get("title", "Research Document") if doc else "Research Document"
     pages = doc.get("pages", []) if doc else []
@@ -293,12 +325,16 @@ async def query_research_document(
 @router.post("/concept-graph", response_model=ConceptGraphResponse)
 async def generate_concept_graph(
     payload: ResearchQueryRequest,
+    current_user: Optional[User] = Depends(optional_current_user),
 ):
     """
     Generate interactive Concept Knowledge Graph & Mind Map nodes and edges.
     """
     doc_id = payload.doc_id or "sample"
-    doc = _RESEARCH_CACHE.get(doc_id) or (SAMPLE_RESEARCH_PAPER if doc_id == "sample" else None)
+    uid = current_user.id if current_user else None
+    doc = _RESEARCH_CACHE.get(doc_id, user_id=uid)
+    if not doc and doc_id != "sample":
+        raise HTTPException(status_code=404, detail="Research document not found or access denied")
     
     doc_title = doc.get("title", "Research Document") if doc else "Research Document"
     pages = doc.get("pages", []) if doc else []
@@ -372,13 +408,17 @@ async def generate_concept_graph(
 @router.post("/export-slides")
 async def export_research_to_slides(
     payload: SlideExportRequest,
+    current_user: Optional[User] = Depends(optional_current_user),
 ):
     """
     Synthesize research findings into a structured presentation deck
     ready for instant loading into MOTHER's Presentation Studio.
     """
     doc_id = payload.doc_id or "sample"
-    doc = _RESEARCH_CACHE.get(doc_id) or (SAMPLE_RESEARCH_PAPER if doc_id == "sample" else None)
+    uid = current_user.id if current_user else None
+    doc = _RESEARCH_CACHE.get(doc_id, user_id=uid)
+    if not doc and doc_id != "sample":
+        raise HTTPException(status_code=404, detail="Research document not found or access denied")
     
     doc_title = payload.title or (doc.get("title", "Research Synthesis") if doc else "Research Synthesis")
     pages = doc.get("pages", []) if doc else []

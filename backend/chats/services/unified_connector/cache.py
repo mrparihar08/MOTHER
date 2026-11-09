@@ -20,11 +20,16 @@ DEFAULT_TTLS: Dict[ResultCategory, float] = {
 }
 
 
-class ConnectorCache:
-    """Thread-safe in-memory cache for external connectors to preserve rate limits."""
+from collections import OrderedDict
 
-    def __init__(self) -> None:
-        self._cache: Dict[str, Dict[str, Any]] = {}
+MAX_CONNECTOR_CACHE_ENTRIES = 500
+
+class ConnectorCache:
+    """Thread-safe bounded LRU in-memory cache for external connectors to preserve rate limits."""
+
+    def __init__(self, max_entries: int = MAX_CONNECTOR_CACHE_ENTRIES) -> None:
+        self.max_entries = max_entries
+        self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
 
     def _make_key(self, category: ResultCategory, query: str, **kwargs: Any) -> str:
@@ -41,6 +46,7 @@ class ConnectorCache:
             if now > entry["expires_at"]:
                 del self._cache[key]
                 return None
+            self._cache.move_to_end(key)
             return entry["results"]
 
     def set(
@@ -54,6 +60,10 @@ class ConnectorCache:
         key = self._make_key(category, query, **kwargs)
         ttl = ttl_seconds if ttl_seconds is not None else DEFAULT_TTLS.get(category, 900.0)
         with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            elif len(self._cache) >= self.max_entries:
+                self._cache.popitem(last=False)  # Evict oldest entry (LRU)
             self._cache[key] = {
                 "results": results,
                 "expires_at": time.time() + ttl,

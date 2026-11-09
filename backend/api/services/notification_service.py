@@ -88,13 +88,13 @@ def create_notification(
         db.commit()
         db.refresh(notification)
 
-        # 4. Create Push Delivery Records if push enabled
-        if pref.push_enabled and cat_settings.get("push", True):
+        # 4. Create Push Delivery Records if push enabled for user and this specific category
+        if pref.push_enabled and cat_settings.get(category, True):
             active_subs = (
                 db.query(PushSubscription)
                 .filter(
                     PushSubscription.user_id == user_id,
-                    PushSubscription.disabled_at == None,
+                    PushSubscription.disabled_at.is_(None),
                 )
                 .all()
             )
@@ -142,7 +142,7 @@ def get_user_notifications(
     query = db.query(Notification).filter(Notification.user_id == user_id)
 
     if unread_only:
-        query = query.filter(Notification.read_at == None)
+        query = query.filter(Notification.read_at.is_(None))
 
     if cursor:
         cursor_notif = db.query(Notification).filter(Notification.id == cursor, Notification.user_id == user_id).first()
@@ -164,7 +164,7 @@ def get_user_notifications(
 
     unread_count = (
         db.query(func.count(Notification.id))
-        .filter(Notification.user_id == user_id, Notification.read_at == None)
+        .filter(Notification.user_id == user_id, Notification.read_at.is_(None))
         .scalar()
         or 0
     )
@@ -176,7 +176,7 @@ def get_unread_count(db: Session, user_id: int) -> int:
     """Return count of unread notifications for authenticated user."""
     return (
         db.query(func.count(Notification.id))
-        .filter(Notification.user_id == user_id, Notification.read_at == None)
+        .filter(Notification.user_id == user_id, Notification.read_at.is_(None))
         .scalar()
         or 0
     )
@@ -206,7 +206,7 @@ def mark_all_as_read(db: Session, user_id: int) -> int:
     now = datetime.now(timezone.utc)
     updated = (
         db.query(Notification)
-        .filter(Notification.user_id == user_id, Notification.read_at == None)
+        .filter(Notification.user_id == user_id, Notification.read_at.is_(None))
         .update({Notification.read_at: now}, synchronize_session=False)
     )
     db.commit()

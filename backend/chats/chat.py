@@ -597,11 +597,10 @@ def chat_stream(
             full_text = sanitize_markdown_response(raw_text, user_name=user_name)
 
         conv_id = request.conversation_id or resolved_conv_id
+        conversation = None
         try:
             if conv_id:
                 conversation = find_conversation_by_id(db, conv_id, current_user.id)
-            else:
-                conversation = None
 
             if not conversation:
                 smart_title = generate_conversation_title(user_message)
@@ -783,6 +782,24 @@ async def chat_multimodal(
     return res
 
 
+def _safe_parse_meta_info(raw: Any) -> Optional[Any]:
+    """Safely decode message meta_info without crashing on malformed JSON, arrays, or whitespace."""
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if (cleaned.startswith("{") and cleaned.endswith("}")) or (cleaned.startswith("[") and cleaned.endswith("]")):
+            try:
+                return json.loads(cleaned)
+            except Exception:
+                return None
+    return None
+
+
 @router.get("/history")
 def get_chat_history(
     conversation_id: Optional[Union[int, str]] = Query(None, description="ID or unique ID of the conversation to load"),
@@ -840,7 +857,7 @@ def get_chat_history(
                 "content": m.content,
                 "input_mode": getattr(m, "input_mode", "chat") or "chat",
                 "message_status": getattr(m, "message_status", "completed") or "completed",
-                "meta_info": (json.loads(m.meta_info) if getattr(m, "meta_info", None) and str(m.meta_info).startswith("{") else None),
+                "meta_info": _safe_parse_meta_info(getattr(m, "meta_info", None)),
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m in messages

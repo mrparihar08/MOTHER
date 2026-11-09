@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
@@ -11,6 +12,7 @@ from backend.api.schemas.vitya import (
 )
 from backend.api.auth import token_required
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -18,25 +20,22 @@ router = APIRouter()
 # GET ALL CALENDAR EVENTS
 # ---------------------------
 @router.get("", response_model=List[CalendarEventResponse])
-@router.get("/", response_model=List[CalendarEventResponse])
 def get_calendar_events(
     db: Session = Depends(get_db),
     current_user: User = Depends(token_required),
 ):
-    events = (
+    return (
         db.query(CalendarEvent)
         .filter(CalendarEvent.user_id == current_user.id)
         .order_by(CalendarEvent.date.asc(), CalendarEvent.id.asc())
         .all()
     )
-    return events
 
 
 # ---------------------------
 # CREATE CALENDAR EVENT
 # ---------------------------
 @router.post("", response_model=CalendarEventResponse, status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=CalendarEventResponse, status_code=status.HTTP_201_CREATED)
 def create_calendar_event(
     event: CalendarEventCreate,
     db: Session = Depends(get_db),
@@ -64,11 +63,18 @@ def create_calendar_event(
         user_id=current_user.id,
     )
 
-    db.add(new_event)
-    db.commit()
-    db.refresh(new_event)
-
-    return new_event
+    try:
+        db.add(new_event)
+        db.commit()
+        db.refresh(new_event)
+        return new_event
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while creating calendar event: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save calendar event due to a database error. Transaction rolled back.",
+        ) from exc
 
 
 # ---------------------------
@@ -119,10 +125,17 @@ def update_calendar_event(
     if "description" in update_data:
         event.description = update_data["description"].strip() if update_data["description"] else None
 
-    db.commit()
-    db.refresh(event)
-
-    return event
+    try:
+        db.commit()
+        db.refresh(event)
+        return event
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while updating calendar event %s: %s", event_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update calendar event due to a database error. Transaction rolled back.",
+        ) from exc
 
 
 # ---------------------------
@@ -146,7 +159,14 @@ def delete_calendar_event(
             detail="Calendar event not found",
         )
 
-    db.delete(event)
-    db.commit()
-
-    return {"message": "Calendar event deleted successfully"}
+    try:
+        db.delete(event)
+        db.commit()
+        return {"message": "Calendar event deleted successfully"}
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while deleting calendar event %s: %s", event_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete calendar event due to a database error. Transaction rolled back.",
+        ) from exc

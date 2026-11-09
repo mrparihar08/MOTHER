@@ -1,7 +1,40 @@
 from datetime import date as dt_date, datetime
+import re
 from typing import Optional, Union
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+
+def _validate_iso_date(v: Optional[str]) -> Optional[str]:
+    """Validate and normalize date strings to strict ISO 8601 YYYY-MM-DD format."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        try:
+            parsed = datetime.fromisoformat(s).date()
+            return parsed.isoformat()
+        except Exception:
+            raise ValueError("Date must be in YYYY-MM-DD format (e.g. 2026-10-15)")
+    try:
+        dt_date.fromisoformat(s)
+    except Exception:
+        raise ValueError("Invalid calendar date")
+    return s
+
+
+def _validate_time_format(v: Optional[str]) -> Optional[str]:
+    """Validate time string to HH:MM or HH:MM:SS format."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    if not re.match(r"^\d{1,2}:\d{2}(:\d{2})?$", s):
+        raise ValueError("Time must be in HH:MM format (e.g. 14:30)")
+    return s
 
 
 # ---------------------------
@@ -11,7 +44,7 @@ class Register(BaseModel):
     name: str = Field(..., min_length=1)
     username: str = Field(..., min_length=1)
     email: EmailStr
-    password: str = Field(..., min_length=4)
+    password: str = Field(..., min_length=8)
 
 
 class Login(BaseModel):
@@ -25,7 +58,7 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
     token: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=4)
+    new_password: str = Field(..., min_length=8)
 
 
 class RefreshTokenRequest(BaseModel):
@@ -226,9 +259,22 @@ class TaskResponse(BaseModel):
 # ---------------------------
 class CalendarEventCreate(BaseModel):
     title: str = Field(..., min_length=1)
-    date: str = Field(..., min_length=1)  # e.g., "2026-09-20"
+    date: str = Field(..., min_length=1, description="Event date in YYYY-MM-DD format")
     time: Optional[str] = None
     description: Optional[str] = None
+
+    @field_validator("date")
+    @classmethod
+    def validate_date(cls, v: str) -> str:
+        res = _validate_iso_date(v)
+        if not res:
+            raise ValueError("Event date cannot be empty")
+        return res
+
+    @field_validator("time")
+    @classmethod
+    def validate_time(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_time_format(v)
 
 
 class CalendarEventUpdate(BaseModel):
@@ -236,6 +282,16 @@ class CalendarEventUpdate(BaseModel):
     date: Optional[str] = Field(None, min_length=1)
     time: Optional[str] = None
     description: Optional[str] = None
+
+    @field_validator("date")
+    @classmethod
+    def validate_date(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_iso_date(v)
+
+    @field_validator("time")
+    @classmethod
+    def validate_time(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_time_format(v)
 
 
 class CalendarEventResponse(BaseModel):
@@ -288,7 +344,6 @@ class UserSettingsUpdate(BaseModel):
     marketing: Optional[bool] = None
     two_factor_enabled: Optional[bool] = None
     data_privacy_opt_in: Optional[bool] = None
-    subscription_plan: Optional[str] = None
 
 
 class SupportTicketCreate(BaseModel):
@@ -312,7 +367,7 @@ class SupportTicketResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=6)
+    new_password: str = Field(..., min_length=8)
 
 
 class SubscriptionSelectRequest(BaseModel):
@@ -355,6 +410,11 @@ class SavingsGoalCreate(BaseModel):
     category: Optional[str] = None
     target_date: Optional[str] = None
 
+    @field_validator("target_date")
+    @classmethod
+    def validate_target_date(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_iso_date(v)
+
 
 class SavingsGoalUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=1)
@@ -363,6 +423,11 @@ class SavingsGoalUpdate(BaseModel):
     category: Optional[str] = None
     target_date: Optional[str] = None
     is_completed: Optional[bool] = None
+
+    @field_validator("target_date")
+    @classmethod
+    def validate_target_date(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_iso_date(v)
 
 
 class SavingsDepositRequest(BaseModel):
@@ -375,11 +440,11 @@ class SavingsGoalResponse(BaseModel):
     title: str
     target_amount: float
     current_amount: float
-    percentage_completed: float
+    percentage_completed: float = 0.0
     category: Optional[str] = None
     target_date: Optional[str] = None
     is_completed: bool
-    created_at: datetime
+    created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
@@ -396,6 +461,11 @@ class SubscriptionCreate(BaseModel):
     next_due_date: Optional[str] = None
     auto_renew: Optional[bool] = True
 
+    @field_validator("next_due_date")
+    @classmethod
+    def validate_due_date(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_iso_date(v)
+
 
 class SubscriptionUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1)
@@ -405,6 +475,11 @@ class SubscriptionUpdate(BaseModel):
     next_due_date: Optional[str] = None
     auto_renew: Optional[bool] = None
     status: Optional[str] = None
+
+    @field_validator("next_due_date")
+    @classmethod
+    def validate_due_date(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_iso_date(v)
 
 
 class SubscriptionResponse(BaseModel):

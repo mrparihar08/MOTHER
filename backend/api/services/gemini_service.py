@@ -2,16 +2,27 @@ from google import genai
 from google.genai import types
 import os
 import time
+import logging
 from typing import Optional
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Ensure root .env is always loaded regardless of current working directory
 _BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 load_dotenv(os.path.join(_BASE_DIR, ".env"))
 load_dotenv()
 
+# Real, verified Google Gemini model endpoints
 PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-flash-latest"]
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", 
+                   "gemini-3.5-flash", 
+                   "gemini-3.6-flash", 
+                   "gemini-flash-latest",
+                   "gemini-2.0-flash",
+                   "gemini-1.5-flash",
+                   "gemini-2.5-flash",
+                   "gemini-1.5-pro"]
 
 _client = None
 
@@ -30,7 +41,7 @@ def get_gemini_client(force_new: bool = False):
     try:
         _client = genai.Client(api_key=api_key)
     except Exception as e:
-        print(f"Failed to initialize Gemini client: {e}")
+        logger.error("Failed to initialize Gemini client: %s", e)
         _client = None
     return _client
 
@@ -84,7 +95,7 @@ def generate_response(
                     time.sleep(1)
                     client = get_gemini_client(force_new=True)
                     continue
-                print(f"Model '{model_name}' failed: {e}. Trying next fallback...")
+                logger.warning("Model '%s' failed: %s. Trying next fallback...", model_name, e)
                 break
 
     return f"Gemini error (All models failed): {last_error}"
@@ -132,7 +143,7 @@ def generate_response_stream(
                     time.sleep(1)
                     client = get_gemini_client(force_new=True)
                     continue
-                print(f"Model '{model_name}' stream failed: {e}. Trying next fallback...")
+                logger.warning("Model '%s' stream failed: %s. Trying next fallback...", model_name, e)
                 break
         if succeeded:
             return

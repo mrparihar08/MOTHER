@@ -364,7 +364,10 @@ class MonteCarloRequest(BaseModel):
 
 
 @router.post("/monte-carlo-simulation")
-def simulate_monte_carlo(req: MonteCarloRequest):
+def simulate_monte_carlo(
+    req: MonteCarloRequest,
+    current_user: AuthenticatedUser = Depends(token_required),
+):
     """
     High-Performance Monte Carlo Investment & Retirement Simulator:
     Simulates 1,000 geometric Brownian motion market paths based on the user's

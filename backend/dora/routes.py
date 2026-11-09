@@ -1,7 +1,8 @@
 import re
 import logging
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends, File, Form, UploadFile
+from backend.api.auth import token_required, AuthenticatedUser
 from pydantic import BaseModel, Field
 
 from backend.dora.engine import engine, TYPE_TO_SPECIALIST, DEFAULT_PRECAUTIONS, DEFAULT_TESTS
@@ -109,7 +110,11 @@ def get_diseases():
     return {"total": len(summary), "diseases": summary}
 
 @router.post("/predict")
-def predict_disease_endpoint(request: SymptomsRequest, top_k: int = Query(5, ge=1, le=15)):
+def predict_disease_endpoint(
+    request: SymptomsRequest,
+    top_k: int = Query(5, ge=1, le=15),
+    current_user: AuthenticatedUser = Depends(token_required),
+):
     """
     Predicts condition based on symptom set, returns confidence ranking,
     specialist recommendation, precautions, suggested lab tests, triage urgency,
@@ -179,7 +184,10 @@ def predict_disease_endpoint(request: SymptomsRequest, top_k: int = Query(5, ge=
         raise HTTPException(status_code=500, detail=f"Internal prediction error: {str(e)}")
 
 @router.post("/chat")
-def ai_health_chat(request: ChatRequest):
+def ai_health_chat(
+    request: ChatRequest,
+    current_user: AuthenticatedUser = Depends(token_required),
+):
     """
     Intelligent AI Health Consultation Assistant powered by Gemini & DORA Knowledge Engine.
     Provides empathetic, grounded clinical guidance, triage warnings, specialist referrals, and precautions.
@@ -330,7 +338,10 @@ def ai_health_chat(request: ChatRequest):
     }
 
 @router.post("/health-assessment")
-def calculate_health_assessment(req: HealthAssessmentRequest):
+def calculate_health_assessment(
+    req: HealthAssessmentRequest,
+    current_user: AuthenticatedUser = Depends(token_required),
+):
     """
     Calculates Body Mass Index (BMI), Basal Metabolic Rate (BMR),
     daily water requirements, cardiovascular wellness risk profile,
@@ -603,7 +614,9 @@ async def interpret_lab_report(
     file: Optional[UploadFile] = File(None),
     raw_text: Optional[str] = Form(None),
     panel_title: Optional[str] = Form("Diagnostic Lab Report"),
+    current_user: AuthenticatedUser = Depends(token_required),
 ):
+    MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB limit
     """
     Parses blood work, CBC, and lipid panel reports from uploaded PDF or text.
     Identifies biomarkers, flags abnormal levels with color badges, and formulates physician questions.
@@ -612,6 +625,8 @@ async def interpret_lab_report(
 
     if file and file.filename:
         file_bytes = await file.read()
+        if len(file_bytes) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded report file too large. Max allowed is 10 MB.")
         if file.filename.lower().endswith(".pdf"):
             try:
                 import pypdf, io

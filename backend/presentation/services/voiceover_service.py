@@ -10,7 +10,9 @@ import edge_tts
 
 logger = logging.getLogger(__name__)
 
-VOICEOVER_DIR = Path(os.getenv("PPT_VOICEOVER_DIR", "./outputs/voiceovers")).resolve()
+# Anchor directory strictly to project root
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent.parent
+VOICEOVER_DIR = Path(os.getenv("PPT_VOICEOVER_DIR", str(ROOT_DIR / "outputs" / "voiceovers"))).resolve()
 VOICEOVER_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_VOICE_EN = "en-US-AriaNeural"

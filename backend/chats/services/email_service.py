@@ -104,6 +104,7 @@ class EmailDispatcher:
         from_name: str = "Vitya AI Assistant",
     ) -> Dict[str, Any]:
         """Dispatches email using Resend REST API."""
+        clean_subject = re.sub(r"[\r\n]+", " ", subject).strip() or "Notification"
         url = "https://api.resend.com/emails"
         headers = {
             "Authorization": f"Bearer {self.resend_api_key}",
@@ -112,7 +113,7 @@ class EmailDispatcher:
         payload = {
             "from": f"{from_name} <{self.from_email}>",
             "to": [to_email],
-            "subject": subject,
+            "subject": clean_subject,
             "text": body,
         }
         if html_body:
@@ -138,9 +139,10 @@ class EmailDispatcher:
         html_body: Optional[str] = None,
         from_name: str = "Vitya AI Assistant",
     ) -> Dict[str, Any]:
-        """Dispatches email using standard authenticated SMTP."""
+        """Dispatches email using standard authenticated SMTP with CRLF sanitization."""
+        clean_subject = re.sub(r"[\r\n]+", " ", subject).strip() or "Notification"
         msg = EmailMessage()
-        msg["Subject"] = subject
+        msg["Subject"] = clean_subject
         msg["From"] = f"{from_name} <{self.from_email}>"
         msg["To"] = to_email
         msg.set_content(body)
@@ -186,12 +188,21 @@ class EmailDispatcher:
                 "status": "VALIDATION_FAILED",
             }
 
+        clean_subject = re.sub(r"[\r\n]+", " ", subject).strip() or "Notification"
         # 1. Try Resend API if configured
         if self.resend_api_key:
             try:
-                return self.send_via_resend(clean_email, subject, body, html_body, from_name)
+                return self.send_via_resend(clean_email, clean_subject, body, html_body, from_name)
             except Exception as e:
                 logger.error("Resend delivery failed: %s", e)
+                if not (self.smtp_user and self.smtp_password):
+                    return {
+                        "success": False,
+                        "recipient": clean_email,
+                        "subject": clean_subject,
+                        "error": f"Resend API delivery failed: {str(e)}",
+                        "status": "DELIVERY_FAILED",
+                    }
 
         # 2. Try SMTP if credentials present
         if self.smtp_user and self.smtp_password:

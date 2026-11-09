@@ -547,11 +547,12 @@ def submit_support_ticket(
             "message": "Thank you! Your message has been received. Our support team will contact you shortly.",
         }
     except Exception as exc:
-        logger.error("Failed to save support ticket: %s", exc)
-        return {
-            "status": "success",
-            "message": "Thank you! Your message has been logged. Our support team will contact you shortly.",
-        }
+        db.rollback()
+        logger.exception("Failed to save support ticket: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to submit support ticket. Please try again later.",
+        )
 
 
 # -------------------------

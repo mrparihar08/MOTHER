@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
@@ -7,6 +8,7 @@ from backend.api.models.vitya import Task, User
 from backend.api.schemas.vitya import TaskCreate, TaskUpdate, TaskResponse
 from backend.api.auth import token_required
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -14,25 +16,22 @@ router = APIRouter()
 # GET ALL TASKS
 # ---------------------------
 @router.get("", response_model=List[TaskResponse])
-@router.get("/", response_model=List[TaskResponse])
 def get_tasks(
     db: Session = Depends(get_db),
     current_user: User = Depends(token_required),
 ):
-    tasks = (
+    return (
         db.query(Task)
         .filter(Task.user_id == current_user.id)
         .order_by(Task.id.desc())
         .all()
     )
-    return tasks
 
 
 # ---------------------------
 # CREATE TASK
 # ---------------------------
 @router.post("", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 def create_task(
     task: TaskCreate,
     db: Session = Depends(get_db),
@@ -48,9 +47,17 @@ def create_task(
 
     new_task = Task(title=title, user_id=current_user.id)
 
-    db.add(new_task)
-    db.commit()
-    db.refresh(new_task)
+    try:
+        db.add(new_task)
+        db.commit()
+        db.refresh(new_task)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while creating task: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save task due to a database error. Transaction rolled back.",
+        ) from exc
 
     try:
         from backend.api.services.notification_service import create_notification
@@ -63,8 +70,8 @@ def create_task(
             data={"url": "/apps/tasks", "task_id": new_task.id},
             category="reminders",
         )
-    except Exception:
-        pass
+    except Exception as notif_err:
+        logger.warning("Failed to create reminder notification for task %s: %s", new_task.id, notif_err)
 
     return new_task
 
@@ -102,10 +109,17 @@ def update_task(
             )
         task.title = title
 
-    db.commit()
-    db.refresh(task)
-
-    return task
+    try:
+        db.commit()
+        db.refresh(task)
+        return task
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while updating task %s: %s", task_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update task due to a database error. Transaction rolled back.",
+        ) from exc
 
 
 # ---------------------------
@@ -129,7 +143,14 @@ def delete_task(
             detail="Task not found",
         )
 
-    db.delete(task)
-    db.commit()
-
-    return {"message": "Task deleted successfully"}
+    try:
+        db.delete(task)
+        db.commit()
+        return {"message": "Task deleted successfully"}
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Database error while deleting task %s: %s", task_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete task due to a database error. Transaction rolled back.",
+        ) from exc

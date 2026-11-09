@@ -50,7 +50,16 @@ AWS_REGION = os.getenv("AWS_REGION") or os.getenv("S3_REGION", "us-east-1")
 AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET") or os.getenv("S3_BUCKET_NAME")
 AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL") or os.getenv("S3_ENDPOINT_URL")  # e.g., Cloudflare R2
 
-SECRET_KEY = os.getenv("SECRET_KEY", "mother-storage-secret-key-32b-min")
+import secrets
+
+_ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
+SECRET_KEY = os.getenv("SECRET_KEY") or os.getenv("JWT_SECRET_KEY")
+if _ENVIRONMENT == "production":
+    if not SECRET_KEY or SECRET_KEY in {"change-me", "dev-secret-key", "secret", "mother-storage-secret-key-32b-min"}:
+        raise RuntimeError("CRITICAL: A secure SECRET_KEY environment variable is required in production for storage HMAC signing!")
+elif not SECRET_KEY:
+    SECRET_KEY = secrets.token_urlsafe(32)
+    logger.warning("WARNING: SECRET_KEY not configured. Generated ephemeral secure key for local storage HMAC.")
 
 
 def sanitize_filename(filename: str) -> str:

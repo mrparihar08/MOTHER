@@ -67,6 +67,10 @@ def update_user_settings(
     settings = get_or_create_settings(current_user.id, db)
 
     data = update_data.model_dump(exclude_unset=True)
+    # Prevent privilege escalation: protect sensitive fields
+    for protected in ("subscription_plan", "subscription_status", "user_id", "id"):
+        data.pop(protected, None)
+
     for field, val in data.items():
         if hasattr(settings, field) and val is not None:
             setattr(settings, field, val)
@@ -98,10 +102,10 @@ def change_password(
             detail="Incorrect current password",
         )
 
-    if len(req.new_password) < 6:
+    if len(req.new_password) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="New password must be at least 6 characters",
+            detail="New password must be at least 8 characters",
         )
 
     user.password = pwd_context.hash(req.new_password)
@@ -135,13 +139,22 @@ def select_subscription(
     db: Session = Depends(get_db),
     current_user: AuthenticatedUser = Depends(token_required),
 ):
-    settings = get_or_create_settings(current_user.id, db)
-    settings.subscription_plan = req.plan_name.strip()
-    settings.subscription_status = "active"
-    db.commit()
-    db.refresh(settings)
-    return {
-        "message": f"Successfully activated {settings.subscription_plan} plan!",
-        "plan_name": settings.subscription_plan,
-        "status": settings.subscription_status,
-    }
+    requested_plan = req.plan_name.strip()
+    # Allow self-activation only for Free Tier
+    if requested_plan.lower() in ("free", "free tier", "basic"):
+        settings = get_or_create_settings(current_user.id, db)
+        settings.subscription_plan = "Free Tier"
+        settings.subscription_status = "active"
+        db.commit()
+        db.refresh(settings)
+        return {
+            "message": "Switched to Free Tier plan.",
+            "plan_name": settings.subscription_plan,
+            "status": settings.subscription_status,
+        }
+
+    # Paid plans require checkout/webhook confirmation to prevent privilege escalation
+    raise HTTPException(
+        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+        detail=f"Subscription plan '{requested_plan}' requires payment verification. Please complete checkout to upgrade.",
+    )

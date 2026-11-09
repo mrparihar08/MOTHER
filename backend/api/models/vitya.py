@@ -310,6 +310,12 @@ class SavingsGoal(Base, TimestampMixin):
 
     user = relationship("User", back_populates="savings_goals")
 
+    @property
+    def percentage_completed(self) -> float:
+        if self.target_amount and self.target_amount > 0:
+            return round(min(100.0, (self.current_amount / self.target_amount) * 100.0), 2)
+        return 0.0
+
 
 class RecurringSubscription(Base, TimestampMixin):
     __tablename__ = "recurring_subscriptions"

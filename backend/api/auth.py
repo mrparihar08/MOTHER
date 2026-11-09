@@ -9,14 +9,18 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 logger = logging.getLogger(__name__)
 
+import secrets
+
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 SECRET_KEY = os.getenv("SECRET_KEY") or os.getenv("JWT_SECRET_KEY")
 
-if ENVIRONMENT == "production" and (not SECRET_KEY or SECRET_KEY in {"change-me", "dev-secret-key"}):
-    raise RuntimeError("A secure SECRET_KEY environment variable is required in production")
-
-if not SECRET_KEY:
-    SECRET_KEY = "dev-secret-key"
+if ENVIRONMENT == "production":
+    if not SECRET_KEY or SECRET_KEY in {"change-me", "dev-secret-key", "secret", "mother-storage-secret-key-32b-min"}:
+        raise RuntimeError("CRITICAL: A secure SECRET_KEY environment variable is required in production!")
+elif not SECRET_KEY:
+    # In non-production, prevent known-key forgery by generating an ephemeral cryptographically secure secret
+    SECRET_KEY = secrets.token_urlsafe(32)
+    logger.warning("WARNING: SECRET_KEY not found in environment. Generated an ephemeral secure random key for this session.")
 
 ALGORITHM = "HS256"
 # 365 Days persistent session (525,600 minutes) to prevent frequent session expiration
@@ -100,21 +104,16 @@ def decode_token(token: str) -> Dict[str, Any]:
 
 def token_required(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-    token_param: Optional[str] = Query(None, alias="token"),
 ) -> AuthenticatedUser:
-    """Mandatory JWT authentication dependency. Validates JWT claims statelessly without DB queries."""
-    token = None
-    if credentials:
-        token = credentials.credentials
-    elif token_param:
-        token = token_param
-
-    if not token:
+    """Mandatory JWT authentication dependency. Strictly validates JWT claims from Authorization: Bearer header."""
+    if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    token = credentials.credentials
 
     try:
         payload = decode_token(token)
@@ -164,17 +163,12 @@ def token_required(
 
 def optional_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_optional),
-    token_param: Optional[str] = Query(None, alias="token"),
 ) -> Optional[AuthenticatedUser]:
-    """Optional JWT authentication dependency. Returns AuthenticatedUser or None statelessly without raising 401."""
-    token = None
-    if credentials:
-        token = credentials.credentials
-    elif token_param:
-        token = token_param
-
-    if not token:
+    """Optional JWT authentication dependency. Returns AuthenticatedUser or None from Authorization: Bearer header."""
+    if not credentials or not credentials.credentials:
         return None
+
+    token = credentials.credentials
 
     try:
         payload = decode_token(token)

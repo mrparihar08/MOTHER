@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import logging
+import uuid
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -14,8 +17,55 @@ from backend.api.auth import token_required, optional_current_user
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# Execution Audit Logs (in-memory per session)
-_AUTOMATION_LOGS: List[Dict[str, Any]] = []
+# Persistent File Stores in instance/ directory
+INSTANCE_DIR = Path(__file__).resolve().parent.parent.parent / "instance"
+INSTANCE_DIR.mkdir(parents=True, exist_ok=True)
+ROUTINES_FILE = INSTANCE_DIR / "automations_routines.json"
+LOGS_FILE = INSTANCE_DIR / "automations_logs.json"
+
+
+def _load_user_routines_store() -> Dict[str, List[Dict[str, Any]]]:
+    """Load persistent custom user automation routines."""
+    if ROUTINES_FILE.exists():
+        try:
+            with open(ROUTINES_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to load automations_routines.json: %s", exc)
+    return {}
+
+
+def _save_user_routines_store(store: Dict[str, List[Dict[str, Any]]]) -> None:
+    """Safely persist custom user routines to disk."""
+    try:
+        tmp_file = ROUTINES_FILE.with_suffix(".tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(store, f, indent=2)
+        tmp_file.replace(ROUTINES_FILE)
+    except Exception as exc:
+        logger.error("Failed to save automations_routines.json: %s", exc)
+
+
+def _load_logs() -> List[Dict[str, Any]]:
+    """Load persistent execution audit logs."""
+    if LOGS_FILE.exists():
+        try:
+            with open(LOGS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to load automations_logs.json: %s", exc)
+    return []
+
+
+def _save_logs(logs: List[Dict[str, Any]]) -> None:
+    """Safely persist execution audit logs to disk."""
+    try:
+        tmp_file = LOGS_FILE.with_suffix(".tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(logs[:150], f, indent=2)
+        tmp_file.replace(LOGS_FILE)
+    except Exception as exc:
+        logger.error("Failed to save automations_logs.json: %s", exc)
 
 # Default Neural Routines Specification
 DEFAULT_ROUTINES = [
@@ -128,10 +178,6 @@ DEFAULT_ROUTINES = [
     },
 ]
 
-# User Custom Routines Store (keyed by user_id)
-_USER_ROUTINES: Dict[int, List[Dict[str, Any]]] = {}
-
-
 class CreateRoutineRequest(BaseModel):
     title: str
     description: str
@@ -151,9 +197,9 @@ class ExecuteRoutineResponse(BaseModel):
 
 
 def _get_routines_for_user(user_id: int) -> List[Dict[str, Any]]:
-    custom = _USER_ROUTINES.get(user_id, [])
-    # Merge defaults with custom
-    return list(DEFAULT_ROUTINES) + custom
+    store = _load_user_routines_store()
+    custom = store.get(str(user_id), [])
+    return [dict(d) for d in DEFAULT_ROUTINES] + custom
 
 
 @router.get("/routines")
@@ -162,9 +208,10 @@ def get_all_routines(
 ):
     """Retrieve all active and configured Neural Automation routines."""
     uid = current_user.id if current_user else 0
+    routines = _get_routines_for_user(uid)
     return {
-        "count": len(_get_routines_for_user(uid)),
-        "routines": _get_routines_for_user(uid),
+        "count": len(routines),
+        "routines": routines,
     }
 
 
@@ -173,10 +220,10 @@ def create_custom_routine(
     payload: CreateRoutineRequest,
     current_user: User = Depends(token_required),
 ):
-    """Create a new custom user automation routine."""
+    """Create a new custom user automation routine and persist to storage."""
     uid = current_user.id
-    routine_id = f"routine_custom_{Date.now() if False else abs(hash(payload.title + str(datetime.now())))}"
-    
+    routine_id = f"routine_custom_{uuid.uuid4().hex[:12]}"
+
     new_routine = {
         "id": routine_id,
         "title": payload.title,
@@ -190,9 +237,12 @@ def create_custom_routine(
         "run_count": 0,
     }
 
-    if uid not in _USER_ROUTINES:
-        _USER_ROUTINES[uid] = []
-    _USER_ROUTINES[uid].append(new_routine)
+    store = _load_user_routines_store()
+    key = str(uid)
+    if key not in store:
+        store[key] = []
+    store[key].append(new_routine)
+    _save_user_routines_store(store)
 
     return new_routine
 
@@ -202,13 +252,23 @@ def toggle_routine_active(
     routine_id: str,
     current_user: Optional[User] = Depends(optional_current_user),
 ):
-    """Toggle a routine's active/paused state."""
+    """Toggle a routine's active/paused state and persist."""
     uid = current_user.id if current_user else 0
-    all_routines = _get_routines_for_user(uid)
-    for r in all_routines:
+    store = _load_user_routines_store()
+    key = str(uid)
+    user_routines = store.get(key, [])
+
+    for r in user_routines:
+        if r["id"] == routine_id:
+            r["active"] = not r.get("active", True)
+            _save_user_routines_store(store)
+            return {"routine_id": routine_id, "active": r["active"]}
+
+    for r in DEFAULT_ROUTINES:
         if r["id"] == routine_id:
             r["active"] = not r.get("active", True)
             return {"routine_id": routine_id, "active": r["active"]}
+
     raise HTTPException(status_code=404, detail="Routine not found")
 
 
@@ -269,7 +329,7 @@ def execute_routine_now(
                     title=event_title,
                     date=event_date,
                     time=event_time,
-                    category=event_cat,
+                    description=f"[{event_cat}] {event_title}",
                     user_id=uid,
                 )
                 db.add(new_event)
@@ -354,8 +414,20 @@ def execute_routine_now(
     routine["last_run"] = "Just now"
     routine["run_count"] = routine.get("run_count", 0) + 1
 
+    # Persist updated routine stats in store if custom routine
+    store = _load_user_routines_store()
+    u_str = str(uid)
+    if u_str in store:
+        for idx, r in enumerate(store[u_str]):
+            if r.get("id") == routine_id:
+                store[u_str][idx]["last_run"] = "Just now"
+                store[u_str][idx]["run_count"] = routine["run_count"]
+                _save_user_routines_store(store)
+                break
+
+    log_id = f"log_{uuid.uuid4().hex[:12]}"
     log_entry = {
-        "log_id": f"log_{abs(hash(routine_id + now_str))}",
+        "log_id": log_id,
         "routine_id": routine_id,
         "routine_title": routine["title"],
         "icon": routine.get("icon", "⚡"),
@@ -363,13 +435,15 @@ def execute_routine_now(
         "executed_actions": executed_actions,
         "status": "SUCCESS",
     }
-    _AUTOMATION_LOGS.insert(0, log_entry)
+    logs = _load_logs()
+    logs.insert(0, log_entry)
+    _save_logs(logs)
 
     return ExecuteRoutineResponse(
         success=True,
         routine_id=routine_id,
         executed_actions=executed_actions,
-        log_id=log_entry["log_id"],
+        log_id=log_id,
         timestamp=now_str,
         message=f"Routine '{routine['title']}' executed successfully ({len(executed_actions)} actions completed).",
     )
@@ -380,7 +454,8 @@ def get_execution_logs(
     limit: int = 30,
 ):
     """Retrieve audit history and telemetry of executed routines."""
+    logs = _load_logs()
     return {
-        "count": len(_AUTOMATION_LOGS[:limit]),
-        "logs": _AUTOMATION_LOGS[:limit],
+        "count": len(logs[:limit]),
+        "logs": logs[:limit],
     }

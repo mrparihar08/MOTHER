@@ -116,35 +116,50 @@ class ProactiveDaemon:
     def get_budget_alerts(self, user_id: int, db: Session) -> List[Dict[str, Any]]:
         """
         Detects budget categories that have exceeded 80% or 100% of their monthly limit.
+        Uses single batch aggregation and explicit calendar month bounds.
         """
         if not user_id:
             return []
         alerts = []
         try:
-            now = datetime.now()
+            now = datetime.now(timezone.utc)
+            start_of_month = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+            if now.month == 12:
+                start_of_next_month = datetime(now.year + 1, 1, 1, tzinfo=timezone.utc)
+            else:
+                start_of_next_month = datetime(now.year, now.month + 1, 1, tzinfo=timezone.utc)
+
             budgets = db.query(Budget).filter(Budget.user_id == user_id).all()
-            for b in budgets:
-                spent = (
-                    db.query(func.sum(Expense.amount))
-                    .filter(
-                        Expense.user_id == user_id,
-                        Expense.category.ilike(f"%{b.category}%"),
-                        extract("year", Expense.date) == now.year,
-                        extract("month", Expense.date) == now.month,
-                    )
-                    .scalar()
-                    or 0.0
+            if not budgets:
+                return []
+
+            # Batch aggregate current month expenses in a single query (eliminates N+1)
+            expense_rows = (
+                db.query(Expense.category, func.sum(Expense.amount))
+                .filter(
+                    Expense.user_id == user_id,
+                    Expense.date >= start_of_month,
+                    Expense.date < start_of_next_month,
                 )
-                if b.monthly_limit > 0:
-                    pct = (spent / b.monthly_limit) * 100
-                    if pct >= 80:
-                        alerts.append({
-                            "category": b.category,
-                            "spent": float(spent),
-                            "limit": float(b.monthly_limit),
-                            "pct": round(pct, 1),
-                            "is_exceeded": pct >= 100,
-                        })
+                .group_by(Expense.category)
+                .all()
+            )
+            spent_by_cat = {cat.strip().lower(): float(amt or 0) for cat, amt in expense_rows if cat}
+
+            for b in budgets:
+                if not b.category or b.monthly_limit <= 0:
+                    continue
+                b_cat = b.category.strip().lower()
+                spent = sum(amt for cat_name, amt in spent_by_cat.items() if b_cat in cat_name or cat_name in b_cat)
+                pct = (spent / b.monthly_limit) * 100
+                if pct >= 80:
+                    alerts.append({
+                        "category": b.category,
+                        "spent": float(spent),
+                        "limit": float(b.monthly_limit),
+                        "pct": round(pct, 1),
+                        "is_exceeded": pct >= 100,
+                    })
         except Exception as e:
             logger.warning("Error checking budget alerts: %s", e)
 

@@ -1,19 +1,43 @@
 from fastapi.concurrency import run_in_threadpool
-import pickle
+import json
+import logging
 import os
+from pathlib import Path
+from datetime import datetime, timezone
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from backend.api.models.vitya import Expense, Income, Budget, SavingsGoal, RecurringSubscription, User
+from backend.chats.services.gemini_service import generate_response
+
+logger = logging.getLogger(__name__)
 
 models = {}
-MODEL_FILE = "models.pkl"
+INSTANCE_DIR = Path(__file__).resolve().parent.parent.parent / "instance"
+INSTANCE_DIR.mkdir(parents=True, exist_ok=True)
+MODEL_FILE = INSTANCE_DIR / "expense_models.json"
 
 def save_models():
-    with open(MODEL_FILE, "wb") as f:
-        pickle.dump(models, f)
+    """Safely persist trained model parameters to JSON (eliminates pickle RCE vulnerabilities)."""
+    try:
+        with open(MODEL_FILE, "w", encoding="utf-8") as f:
+            json.dump(models, f, indent=2)
+    except Exception as exc:
+        logger.error("Failed to save AI expense models: %s", exc)
 
 def load_models():
+    """Safely load trained linear model coefficients from JSON."""
     global models
-    if os.path.exists(MODEL_FILE):
-        with open(MODEL_FILE, "rb") as f:
-            models = pickle.load(f)
+    if MODEL_FILE.exists():
+        try:
+            with open(MODEL_FILE, "r", encoding="utf-8") as f:
+                models = json.load(f)
+        except Exception as exc:
+            logger.error("Failed to load AI expense models: %s", exc)
+            models = {}
+
+# Initialize models from persistent JSON storage
+load_models()
 
 def train_model(df):
     import pandas as pd
@@ -21,6 +45,7 @@ def train_model(df):
 
     models.clear()
 
+    df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
 
     df = df.groupby(
@@ -29,7 +54,7 @@ def train_model(df):
 
     for category in df["category"].unique():
 
-        cat_df = df[df["category"] == category]
+        cat_df = df[df["category"] == category].copy()
 
         if len(cat_df) < 2:
             continue
@@ -39,13 +64,19 @@ def train_model(df):
         model = LinearRegression()
         model.fit(cat_df[["month_index"]], cat_df["amount"])
 
-        models[category] = model
+        # Store model coefficients and intercept safely instead of pickling binary objects
+        models[category] = {
+            "coef": float(model.coef_[0]),
+            "intercept": float(model.intercept_),
+            "data_points": len(cat_df)
+        }
 
     save_models()
 
 def predict(df):
     import pandas as pd
 
+    df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
 
     df_month = df.groupby(
@@ -59,15 +90,27 @@ def predict(df):
         if category not in models:
             continue
 
-        model = models[category]
+        model_data = models[category]
 
-        idx = len(df_month[df_month["category"] == category])
+        # Use stored training data_points to project next future sequential month
+        trained_points = model_data.get("data_points") if isinstance(model_data, dict) else None
+        current_points = len(df_month[df_month["category"] == category])
+        idx = max(trained_points or 0, current_points)
 
-        predicted = model.predict([[idx]])[0]
+        # Support both dictionary format and legacy model fallback
+        if isinstance(model_data, dict):
+            predicted = model_data.get("coef", 0.0) * idx + model_data.get("intercept", 0.0)
+        elif hasattr(model_data, "predict"):
+            predicted = float(model_data.predict([[idx]])[0])
+        else:
+            continue
+
+        # Clamp to 0.0: expenses cannot logically be negative
+        predicted = max(0.0, float(predicted))
 
         result.append({
             "category": category,
-            "prediction": round(predicted,2)
+            "prediction": round(predicted, 2)
         })
 
     return result
@@ -82,12 +125,6 @@ async def async_predict(df):
 # -------------------------------------------------------------
 # FINANCIAL HEALTH & EXECUTIVE SUMMARY SERVICES
 # -------------------------------------------------------------
-from datetime import datetime, timezone
-from sqlalchemy import func
-from sqlalchemy.orm import Session
-from backend.api.models.vitya import Expense, Income, Budget, SavingsGoal, RecurringSubscription, User
-from backend.chats.services.gemini_service import generate_response
-
 
 def compute_financial_health_score(current_user: User, db: Session) -> dict:
     total_income = db.query(func.sum(Income.amount)).filter(Income.user_id == current_user.id).scalar() or 0.0
@@ -103,13 +140,30 @@ def compute_financial_health_score(current_user: User, db: Session) -> dict:
     budgets = db.query(Budget).filter(Budget.user_id == current_user.id).all()
     budget_adherence = 100.0
     if budgets:
+        now = datetime.now()
+        start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        start_of_next_month = (
+            now.replace(year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            if now.month == 12
+            else now.replace(month=now.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        )
+
+        # Batch aggregate current month spending by category (solves N+1 and all-time skew)
+        month_spends = dict(
+            db.query(Expense.category, func.sum(Expense.amount))
+            .filter(
+                Expense.user_id == current_user.id,
+                Expense.date >= start_of_month,
+                Expense.date < start_of_next_month,
+            )
+            .group_by(Expense.category)
+            .all()
+        )
+
         exceeded_count = 0
         for b in budgets:
-            c_spend = db.query(func.sum(Expense.amount)).filter(
-                Expense.user_id == current_user.id,
-                Expense.category == b.category
-            ).scalar() or 0.0
-            if float(c_spend) > b.monthly_limit:
+            c_spend = float(month_spends.get(b.category, 0.0) or 0.0)
+            if c_spend > b.monthly_limit:
                 exceeded_count += 1
         budget_adherence = max(0.0, 100.0 - (exceeded_count / len(budgets) * 50.0))
 

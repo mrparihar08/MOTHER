@@ -26,14 +26,23 @@ router = APIRouter()
 def _fit_and_predict_linear_model(amounts: list[float]) -> float:
     import numpy as np
     from sklearn.linear_model import LinearRegression
-    X = np.arange(len(amounts)).reshape(-1, 1)
-    y = np.array(amounts)
+
+    # Sanitize and filter out null, NaN, or non-finite values
+    clean_amounts = [
+        float(a) for a in amounts
+        if a is not None and not np.isnan(float(a)) and not np.isinf(float(a))
+    ]
+    if len(clean_amounts) < 2:
+        return max(0.0, float(clean_amounts[0])) if clean_amounts else 0.0
+
+    X = np.arange(len(clean_amounts)).reshape(-1, 1)
+    y = np.array(clean_amounts)
 
     model = LinearRegression()
     model.fit(X, y)
 
-    prediction = model.predict([[len(amounts)]])[0]
-    return float(prediction)
+    prediction = model.predict([[len(clean_amounts)]])[0]
+    return max(0.0, float(prediction))
 
 
 # ================= PREDICTION ================= #
@@ -345,15 +354,29 @@ def get_budget_alerts(
     if not budgets:
         return []
 
+    now = datetime.now()
+    start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    start_of_next_month = (
+        now.replace(year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        if now.month == 12
+        else now.replace(month=now.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    )
+
+    # Batch sum current month category spending (avoids N+1 query and all-time skew)
+    category_spends = dict(
+        db.query(Expense.category, func.sum(Expense.amount))
+        .filter(
+            Expense.user_id == current_user.id,
+            Expense.date >= start_of_month,
+            Expense.date < start_of_next_month,
+        )
+        .group_by(Expense.category)
+        .all()
+    )
+
     results = []
     for b in budgets:
-        # Sum total spending in category for current user
-        total_spend = db.query(func.sum(Expense.amount)).filter(
-            Expense.user_id == current_user.id,
-            Expense.category == b.category
-        ).scalar() or 0.0
-
-        total_spend = float(total_spend)
+        total_spend = float(category_spends.get(b.category, 0.0) or 0.0)
         pct = (total_spend / b.monthly_limit) * 100.0 if b.monthly_limit > 0 else 0.0
 
         if pct >= 100.0:

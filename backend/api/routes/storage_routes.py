@@ -5,15 +5,19 @@ import io
 import mimetypes
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.api.auth import AuthenticatedUser, token_required
 from backend.api.services.storage_service import (
     sanitize_filename,
     storage_service,
     verify_local_token,
 )
+
+MAX_UPLOAD_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
+ALLOWED_FOLDERS = {"uploads", "outputs", "assets", "store"}
 
 router = APIRouter()
 
@@ -40,7 +44,11 @@ def get_presigned_url(
     folder: str,
     filename: str,
     expires_in: int = Query(3600, ge=60, le=86400),
+    current_user: AuthenticatedUser = Depends(token_required),
 ):
+    safe_folder = folder.strip().lower()
+    if safe_folder not in ALLOWED_FOLDERS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid folder. Allowed: {list(ALLOWED_FOLDERS)}")
     """
     Generate a presigned download URL for clients to stream directly from cloud storage.
     """
@@ -56,7 +64,13 @@ def get_presigned_url(
 
 
 @router.post("/presigned-upload-url", response_model=PresignedUploadResponse)
-def get_presigned_upload_url(req: PresignedUploadRequest):
+def get_presigned_upload_url(
+    req: PresignedUploadRequest,
+    current_user: AuthenticatedUser = Depends(token_required),
+):
+    safe_folder = req.folder.strip().lower()
+    if safe_folder not in ALLOWED_FOLDERS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid folder. Allowed: {list(ALLOWED_FOLDERS)}")
     """
     Generate a presigned upload URL enabling clients to stream files directly
     to S3 / Supabase Object Storage, bypassing the backend API.
@@ -107,13 +121,24 @@ def signed_download(
 async def upload_file_endpoint(
     file: UploadFile = File(...),
     folder: str = Form("uploads"),
+    current_user: AuthenticatedUser = Depends(token_required),
 ):
     """
     Stream and persist an uploaded file to Cloud Object Storage (or local cache).
+    Requires authenticated user and enforces 25MB file size limit.
     """
+    safe_folder = folder.strip().lower() if folder else "uploads"
+    if safe_folder not in ALLOWED_FOLDERS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid folder. Allowed: {list(ALLOWED_FOLDERS)}")
+
     content = await file.read()
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+    if len(content) > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Uploaded file exceeds maximum limit of {MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)}MB.",
+        )
 
     filename = file.filename or "upload.bin"
     mime_type = file.content_type or "application/octet-stream"
@@ -121,7 +146,7 @@ async def upload_file_endpoint(
     result = storage_service.upload_file(
         file_input=content,
         filename=filename,
-        folder=folder,
+        folder=safe_folder,
         content_type=mime_type,
     )
     return result

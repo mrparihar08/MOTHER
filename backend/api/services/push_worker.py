@@ -91,7 +91,7 @@ def process_pending_deliveries(db: Optional[Session] = None, max_batch: int = 50
                 | (
                     (NotificationDelivery.status == "retrying")
                     & (
-                        (NotificationDelivery.next_retry_at == None)
+                        NotificationDelivery.next_retry_at.is_(None)
                         | (NotificationDelivery.next_retry_at <= now)
                     )
                 )
@@ -111,7 +111,7 @@ def process_pending_deliveries(db: Optional[Session] = None, max_batch: int = 50
                 db.query(PushSubscription)
                 .filter(
                     PushSubscription.id == delivery.subscription_id,
-                    PushSubscription.disabled_at == None,
+                    PushSubscription.disabled_at.is_(None),
                 )
                 .first()
             )

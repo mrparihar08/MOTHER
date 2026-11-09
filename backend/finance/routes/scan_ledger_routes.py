@@ -255,6 +255,12 @@ async def scan_receipt_document(
     file_bytes = await file.read()
     if len(file_bytes) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    MAX_RECEIPT_BYTES = 15 * 1024 * 1024  # 15 MB limit
+    if len(file_bytes) > MAX_RECEIPT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Receipt document exceeds maximum 15MB limit.",
+        )
 
     mime_type = file.content_type or "image/jpeg"
     if file.filename.lower().endswith(".pdf"):
@@ -288,9 +294,12 @@ async def scan_receipt_document(
             "note": "Vision parsed with offline OCR fallback profile.",
         }
 
-    # If auto_post is enabled and user is logged in, write directly to database
+    # If auto_post is enabled, verify authentication and write to database
     posted_record_id = None
-    if auto_post and current_user and result.get("amount", 0) > 0:
+    if auto_post and not current_user:
+        result["posted"] = False
+        result["post_note"] = "Auto-posting skipped: Authentication required to write transactions to your ledger."
+    elif auto_post and current_user and result.get("amount", 0) > 0:
         parsed_dt = parse_date_safely(result.get("date"))
         amount = float(result["amount"])
         t_type = result.get("transaction_type", "expense").lower()
